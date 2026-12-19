@@ -174,9 +174,17 @@ def redact_json(value: Any) -> Any:
 
 
 def resolve_safe_storage_path(storage_root: Path, candidate: str | Path) -> Path:
-    """Ensure a file path resolves strictly inside storage_root (prevents path traversal)."""
+    """Ensure a file path resolves strictly inside storage_root (prevents path traversal cross-platform)."""
+    raw_candidate = str(candidate)
+    if "\x00" in raw_candidate:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid path character detected.",
+        )
+    # Normalize Windows backslashes so '..\\..\\secret' is rejected on POSIX as well as Windows
+    normalized = raw_candidate.replace("\\", "/")
     root_resolved = storage_root.resolve()
-    target = Path(candidate)
+    target = Path(normalized)
     if not target.is_absolute():
         target = root_resolved / target
     target_resolved = target.resolve()
