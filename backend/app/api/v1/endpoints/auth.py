@@ -1,10 +1,13 @@
+import time
+from collections import defaultdict, deque
 from datetime import timedelta
 from typing import Annotated
+from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, status, Response, Request
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, EmailStr, Field
 
 from app.core.config import settings
 from app.core.database import get_db
@@ -20,11 +23,37 @@ from app.models import User
 
 router = APIRouter()
 
+_auth_rate_buckets: dict[str, deque[float]] = defaultdict(deque)
+AUTH_RATE_LIMIT_MAX = 20
+AUTH_RATE_LIMIT_WINDOW = 60
+
+
+def _enforce_auth_rate_limit(request: Request) -> None:
+    if settings.ENVIRONMENT == "test":
+        return
+    ip = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+    bucket = _auth_rate_buckets[ip]
+    while bucket and (now - bucket[0]) > AUTH_RATE_LIMIT_WINDOW:
+        bucket.popleft()
+    if len(bucket) >= AUTH_RATE_LIMIT_MAX:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many authentication attempts. Please try again shortly.",
+        )
+    bucket.append(now)
+
 
 class UserCreate(BaseModel):
     email: EmailStr
-    password: str
-    full_name: str | None = None
+    password: str = Field(..., min_length=8, max_length=128)
+    full_name: str | None = Field(default=None, max_length=255)
+
+
+class UserProfileUpdate(BaseModel):
+    email: EmailStr | None = None
+    password: str | None = Field(default=None, min_length=8, max_length=128)
+    full_name: str | None = Field(default=None, max_length=255)
 
 
 class UserResponse(BaseModel):
@@ -56,7 +85,8 @@ class Message(BaseModel):
 
 
 @router.post("/register", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
-async def register(user_data: UserCreate, db: AsyncSession = Depends(get_db)):
+async def register(request: Request, user_data: UserCreate, db: AsyncSession = Depends(get_db)):
+    _enforce_auth_rate_limit(request)
     # Normalize email addresses consistently across registration and login.
     normalized_email = user_data.email.strip().lower()
 
@@ -111,6 +141,7 @@ async def login(
     request: Request,
     db: AsyncSession = Depends(get_db),
 ):
+    _enforce_auth_rate_limit(request)
     username = None
     password = None
 
@@ -184,7 +215,7 @@ async def refresh_token(token_data: TokenRefresh, db: AsyncSession = Depends(get
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid token type",
             )
-        user_id = payload.get("sub")
+        user_id = UUID(str(payload.get("sub")))
     except Exception:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -238,19 +269,20 @@ async def get_current_user_info(current_user: User = Depends(get_current_active_
 
 @router.put("/me", response_model=UserResponse)
 async def update_current_user(
-    user_update: UserCreate,
+    user_update: UserProfileUpdate,
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db),
 ):
-    normalized_email = user_update.email.strip().lower()
-    if normalized_email != current_user.email:
-        result = await db.execute(select(User).where(User.email == normalized_email))
-        if result.scalar_one_or_none():
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Email already in use",
-            )
-        current_user.email = normalized_email
+    if user_update.email is not None:
+        normalized_email = user_update.email.strip().lower()
+        if normalized_email != current_user.email:
+            result = await db.execute(select(User).where(func.lower(User.email) == normalized_email))
+            if result.scalar_one_or_none():
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Email already in use",
+                )
+            current_user.email = normalized_email
 
     if user_update.full_name is not None:
         current_user.full_name = user_update.full_name

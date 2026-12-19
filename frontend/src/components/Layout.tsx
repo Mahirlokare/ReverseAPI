@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Outlet, NavLink, useLocation } from 'react-router-dom'
+import { Outlet, NavLink, useLocation, useNavigate } from 'react-router-dom'
 import { cn } from '../lib/utils'
 import {
   LayoutDashboard,
@@ -41,6 +41,7 @@ export function Layout() {
   const [sidebarOpen, setSidebarOpen] = useState(true)
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
   const location = useLocation()
+  const navigate = useNavigate()
   const { user, logout: logoutAction } = useAuthStore()
 
   const handleLogout = async () => {
@@ -156,7 +157,7 @@ export function Layout() {
             </div>
           </div>
           <div className="flex space-x-2 mt-3">
-            <Button variant="ghost" size="sm" className="flex-1" onClick={() => {}}>
+            <Button variant="ghost" size="sm" className="flex-1" onClick={() => navigate('/settings')}>
               <Settings className="h-4 w-4 mr-2" />
               <span>Profile</span>
             </Button>

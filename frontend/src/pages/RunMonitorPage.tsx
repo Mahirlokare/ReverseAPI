@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { useParams, useNavigate, Link } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { api } from '../lib/api'
+import { getAuthTokens } from '../lib/auth'
 import { Button } from '../components/ui/Button'
 import { Card, CardHeader, CardTitle, CardContent } from '../components/ui/Card'
 import { Badge } from '../components/ui/Badge'
@@ -99,6 +100,7 @@ export function RunMonitorPage() {
   const queryClient = useQueryClient()
   const [activeTab, setActiveTab] = useState<'overview' | 'events' | 'logs'>('overview')
   const [autoRefresh, setAutoRefresh] = useState(true)
+  const [nowMs, setNowMs] = useState(() => Date.now())
 
   const { data: run, isLoading, error } = useQuery({
     queryKey: ['runs', runId],
@@ -121,8 +123,104 @@ export function RunMonitorPage() {
       const response = await api.get<RunEvent[]>(`/runs/${runId}/events`)
       return response.data
     },
-    enabled: !!runId && activeTab === 'events',
+    enabled: !!runId,
   })
+
+  // Live WebSocket event stream (PRD Section 3.5) with reconnect backoff & historical event recovery
+  useEffect(() => {
+    if (!runId || !autoRefresh) return
+    const tokens = getAuthTokens()
+    if (!tokens?.access_token) return
+
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+    const apiBase = import.meta.env.VITE_API_URL || ''
+    let wsBase = `${protocol}//${window.location.host}`
+    if (apiBase.startsWith('http://') || apiBase.startsWith('https://')) {
+      const u = new URL(apiBase)
+      wsBase = `${u.protocol === 'https:' ? 'wss:' : 'ws:'}//${u.host}`
+    }
+
+    let disposed = false
+    let ws: WebSocket | null = null
+    let reconnectTimer: number | null = null
+    let retryDelayMs = 1000
+    let terminalSeen = false
+
+    const connect = () => {
+      if (disposed || terminalSeen) return
+      ws = new WebSocket(
+        `${wsBase}/ws/runs/${runId}?token=${encodeURIComponent(tokens.access_token)}`
+      )
+
+      ws.onopen = () => {
+        retryDelayMs = 1000
+        // Recover any historical events missed before connect or during reconnect
+        queryClient.invalidateQueries({ queryKey: ['runs', runId, 'events'] })
+        queryClient.invalidateQueries({ queryKey: ['runs', runId] })
+      }
+
+      ws.onmessage = (msg) => {
+        try {
+          const envelope = JSON.parse(msg.data)
+          if (envelope?.type && envelope?.payload) {
+            queryClient.setQueryData<RunEvent[]>(['runs', runId, 'events'], (prev) => {
+              const list = prev ?? []
+              if (list.some((e) => e.id === envelope.event_id)) return list
+              return [
+                ...list,
+                {
+                  id: envelope.event_id,
+                  run_id: envelope.run_id,
+                  event_type: envelope.type,
+                  message: envelope.payload.message ?? null,
+                  metadata: envelope.payload.data ?? null,
+                  created_at: envelope.timestamp,
+                },
+              ]
+            })
+            if (envelope.payload.status) {
+              const nextStatus = String(envelope.payload.status)
+              queryClient.setQueryData<Run | undefined>(['runs', runId], (prev) =>
+                prev ? { ...prev, status: nextStatus } : prev
+              )
+              if (!activeStatuses.includes(nextStatus)) {
+                terminalSeen = true
+                queryClient.invalidateQueries({ queryKey: ['runs', runId] })
+              }
+            }
+          }
+        } catch {
+          // Ignore malformed frame; REST polling stays source of truth
+        }
+      }
+
+      ws.onclose = () => {
+        if (disposed || terminalSeen) return
+        const currentRun = queryClient.getQueryData<Run>(['runs', runId])
+        if (currentRun && !activeStatuses.includes(currentRun.status)) {
+          terminalSeen = true
+          return
+        }
+        reconnectTimer = window.setTimeout(connect, retryDelayMs)
+        retryDelayMs = Math.min(retryDelayMs * 2, 10000)
+      }
+    }
+
+    connect()
+
+    return () => {
+      disposed = true
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer)
+      ws?.close()
+    }
+  }, [runId, autoRefresh, queryClient])
+
+  // Live elapsed timer tick while run is active
+  useEffect(() => {
+    if (!run || !activeStatuses.includes(run.status)) return
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [run])
 
   const { data: logs } = useQuery({
     queryKey: ['runs', runId, 'logs'],
@@ -348,7 +446,11 @@ export function RunMonitorPage() {
               <CardContent className="p-6">
                 <p className="text-sm text-muted-foreground">{run.duration_seconds ? 'Duration' : 'Elapsed'}</p>
                 <p className="font-medium mt-1">
-                  {formatDuration(run.duration_seconds)}
+                  {run.duration_seconds
+                    ? formatDuration(run.duration_seconds)
+                    : run.started_at
+                    ? formatDuration(Math.max(0, Math.floor((nowMs - new Date(run.started_at).getTime()) / 1000)))
+                    : '0s'}
                 </p>
               </CardContent>
             </Card>

@@ -1,9 +1,14 @@
 from contextlib import asynccontextmanager
-from fastapi import FastAPI
+import asyncio
+from uuid import UUID
+import redis.asyncio as aioredis
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from sqlalchemy import text
-from app.core.database import engine, is_sqlite
+from sqlalchemy import select, text
+from app.core.database import engine, is_sqlite, get_db_context
+from app.core.security import decode_token
+from app.models import DiscoveryRun, Project, WorkspaceMember
 import structlog
 
 from app.core.config import settings
@@ -35,6 +40,13 @@ logger = structlog.get_logger()
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Startup
+    if (
+        settings.ENVIRONMENT.lower() == "production"
+        and "development-mode" in settings.SECRET_KEY
+    ):
+        raise RuntimeError(
+            "Refusing to start in production with the default development SECRET_KEY."
+        )
     logger.info("Starting Reverse API Engineer backend", version=settings.APP_VERSION)
     await init_db()
     logger.info("Database initialized")
@@ -62,6 +74,19 @@ app.add_middleware(
     allow_methods=settings.CORS_ALLOW_METHODS,
     allow_headers=settings.CORS_ALLOW_HEADERS,
 )
+
+
+# Security headers middleware
+@app.middleware("http")
+async def add_security_headers(request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 # Global exception handler
@@ -118,6 +143,69 @@ async def health_check():
 
 # Include API router
 app.include_router(api_router, prefix=settings.API_PREFIX)
+
+
+@app.websocket("/ws/runs/{run_id}")
+async def run_events_ws(websocket: WebSocket, run_id: UUID):
+    """Authenticated live WebSocket event streamer backed by Redis Pub/Sub."""
+    token = websocket.query_params.get("token")
+    if not token:
+        auth_header = websocket.headers.get("authorization", "")
+        if auth_header.lower().startswith("bearer "):
+            token = auth_header[7:].strip()
+
+    if not token:
+        await websocket.close(code=4401)
+        return
+
+    try:
+        payload = decode_token(token)
+        if payload.get("type") != "access" or not payload.get("sub"):
+            await websocket.close(code=4401)
+            return
+        user_id = UUID(str(payload["sub"]))
+    except Exception:
+        await websocket.close(code=4401)
+        return
+
+    async with get_db_context() as db:
+        result = await db.execute(
+            select(DiscoveryRun)
+            .join(Project, DiscoveryRun.project_id == Project.id)
+            .join(WorkspaceMember, Project.workspace_id == WorkspaceMember.workspace_id)
+            .where(
+                DiscoveryRun.id == run_id,
+                WorkspaceMember.user_id == user_id,
+            )
+        )
+        if not result.scalar_one_or_none():
+            await websocket.close(code=4403)
+            return
+
+    await websocket.accept()
+    r = aioredis.from_url(settings.REDIS_URL, decode_responses=True)
+    pubsub = r.pubsub()
+    channel = f"run_events:{run_id}"
+    try:
+        await pubsub.subscribe(channel)
+        while True:
+            message = await pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
+            if message and message.get("type") == "message":
+                await websocket.send_text(message["data"])
+            await asyncio.sleep(0.05)
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+    finally:
+        try:
+            await pubsub.unsubscribe(channel)
+        except Exception:
+            pass
+        try:
+            await r.aclose()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

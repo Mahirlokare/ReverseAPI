@@ -1,8 +1,19 @@
 import os
-from pathlib import Path
 from functools import lru_cache
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pathlib import Path
 from typing import Optional
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _derive_sync_url(async_url: str) -> str:
+    value = async_url.strip()
+    if value.startswith("sqlite+aiosqlite://"):
+        return value.replace("sqlite+aiosqlite://", "sqlite://", 1)
+    if value.startswith("postgresql+asyncpg://"):
+        return value.replace("postgresql+asyncpg://", "postgresql://", 1)
+    if value.startswith("postgres://"):
+        return value.replace("postgres://", "postgresql://", 1)
+    return value
 
 
 class Settings(BaseSettings):
@@ -21,11 +32,12 @@ class Settings(BaseSettings):
     API_PREFIX: str = "/api/v1"
 
     # Server
-    HOST: str = "0.0.0.0"
+    HOST: str = "127.0.0.1"
     PORT: int = 8000
 
     # Database
     DATABASE_URL: str = os.getenv("DATABASE_URL", "sqlite+aiosqlite:///./reverse_api_engineer.db")
+    SYNC_DATABASE_URL: str = ""
     DATABASE_POOL_SIZE: int = 10
     DATABASE_MAX_OVERFLOW: int = 20
 
@@ -42,7 +54,10 @@ class Settings(BaseSettings):
     CELERY_RESULT_BACKEND: str = "redis://localhost:6379/2"
 
     # Security
-    SECRET_KEY: str = os.getenv("SECRET_KEY", "reverse-api-engineer-jwt-secret-key-development-mode-min-32-chars")
+    SECRET_KEY: str = os.getenv(
+        "SECRET_KEY",
+        "reverse-api-engineer-jwt-secret-key-development-mode-min-32-chars",
+    )
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
@@ -54,10 +69,13 @@ class Settings(BaseSettings):
     CORS_ALLOW_HEADERS: list[str] = ["*"]
 
     # CLI Execution
+    CLI_BINARY: str = "reverse-api-engineer"
     CLI_EXECUTABLE_PATH: str = "reverse-api-engineer"
     CLI_WORKING_DIR: str = str(Path(__file__).parent.parent.parent / "storage" / "temp")
     CLI_TIMEOUT_SECONDS: int = 3600
+    MAX_RUN_TIMEOUT_SECONDS: int = 600
     MAX_CONCURRENT_JOBS: int = 3
+    USE_IN_MEMORY_WORKER: bool = False
 
     # Browser/Playwright
     PLAYWRIGHT_BROWSERS_PATH: str = ""
@@ -66,8 +84,10 @@ class Settings(BaseSettings):
     # AI Providers
     ANTHROPIC_API_KEY: Optional[str] = None
     OPENAI_API_KEY: Optional[str] = None
+    OPENROUTER_API_KEY: Optional[str] = None
 
     # Storage
+    STORAGE_ROOT: Path = Path(__file__).parent.parent.parent / "storage"
     ARTIFACT_STORAGE_PATH: str = str(Path(__file__).parent.parent.parent / "storage" / "artifacts")
     MAX_UPLOAD_SIZE_MB: int = 100
     MAX_PROJECT_STORAGE_GB: int = 10
@@ -75,6 +95,12 @@ class Settings(BaseSettings):
     # Logging
     LOG_LEVEL: str = "INFO"
     LOG_FORMAT: str = "json"
+
+    def model_post_init(self, __context) -> None:
+        if not self.SYNC_DATABASE_URL:
+            self.SYNC_DATABASE_URL = _derive_sync_url(self.DATABASE_URL)
+        self.STORAGE_ROOT = Path(self.STORAGE_ROOT).resolve()
+        self.STORAGE_ROOT.mkdir(parents=True, exist_ok=True)
 
 
 @lru_cache

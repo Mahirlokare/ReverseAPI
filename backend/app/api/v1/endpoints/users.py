@@ -73,7 +73,22 @@ async def get_user_by_id(
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Get user profile by ID."""
+    """Get user profile by ID (restricted to self or shared-workspace members)."""
+    if user_id != current_user.id:
+        from app.models import WorkspaceMember
+
+        my_ws = select(WorkspaceMember.workspace_id).where(
+            WorkspaceMember.user_id == current_user.id
+        )
+        shared = await db.execute(
+            select(WorkspaceMember.id).where(
+                WorkspaceMember.user_id == user_id,
+                WorkspaceMember.workspace_id.in_(my_ws),
+            )
+        )
+        if not shared.scalar_one_or_none():
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized to view this user profile")
+
     result = await db.execute(select(User).where(User.id == user_id))
     user = result.scalar_one_or_none()
     if not user:

@@ -7,6 +7,7 @@ from sqlalchemy.orm import selectinload
 
 from app.core.database import get_db
 from app.core.security import get_current_active_user
+from app.core.url_security import validate_target_url
 from app.models import (
     User, Project, ProjectSettings, ProjectStatus,
     DiscoveryRun, RunStatus, ExecutionMode,
@@ -55,6 +56,9 @@ async def create_project(
     )
     if not member_result.scalar_one_or_none():
         raise HTTPException(status_code=403, detail="Not a member of this workspace")
+
+    # SSRF validation on project target website
+    validate_target_url(project_data.target_website)
 
     project = Project(
         **project_data.model_dump(),
@@ -247,3 +251,47 @@ async def update_project_settings(
     await db.refresh(settings)
 
     return ProjectSettingsResponse.model_validate(settings)
+
+
+@router.post("/{project_id}/runs", response_model=RunResponse, status_code=status.HTTP_202_ACCEPTED)
+async def start_project_run(
+    project_id: UUID,
+    run_data: RunCreate,
+    current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """PRD Section 3.5 nested run creation endpoint (returns 202 Accepted)."""
+    result = await db.execute(
+        select(Project)
+        .join(WorkspaceMember, Project.workspace_id == WorkspaceMember.workspace_id)
+        .where(
+            Project.id == project_id,
+            WorkspaceMember.user_id == current_user.id,
+        )
+    )
+    project = result.scalar_one_or_none()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found or not authorized")
+
+    clean_url = validate_target_url(run_data.target_url or project.target_website)
+
+    payload_dict = run_data.model_dump()
+    payload_dict["project_id"] = project.id
+    payload_dict["target_url"] = clean_url
+
+    run = DiscoveryRun(
+        **payload_dict,
+        user_id=current_user.id,
+        workspace_id=project.workspace_id,
+        status=RunStatus.QUEUED,
+        execution_config=run_data.model_dump(mode="json"),
+    )
+    db.add(run)
+    await db.commit()
+    await db.refresh(run)
+
+    from app.worker import dispatch_discovery_run
+
+    await dispatch_discovery_run(str(run.id))
+
+    return RunResponse.model_validate(run)

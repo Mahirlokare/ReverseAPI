@@ -141,20 +141,40 @@ async def system_health(
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db),
 ):
-    # Check database
+    from app.cli_adapter import CLIEngineAdapter
+    from app.core.config import settings as app_settings
+    import redis
+
+    # Real database check
     try:
         await db.execute(select(1))
         db_status = "healthy"
     except Exception:
         db_status = "unhealthy"
 
+    # Real Redis check
+    try:
+        r = redis.Redis.from_url(app_settings.REDIS_URL, socket_connect_timeout=1)
+        r.ping()
+        redis_status = "healthy"
+    except Exception:
+        redis_status = "unavailable"
+
+    # Real CLI check
+    cli_info = CLIEngineAdapter("health", "settings").health_check()
+    cli_status = "healthy" if cli_info.get("available") else "unavailable"
+
+    # Real storage check
+    storage_status = "healthy" if app_settings.STORAGE_ROOT.exists() else "unavailable"
+
+    overall = "healthy" if db_status == "healthy" and cli_status == "healthy" and redis_status == "healthy" else "degraded"
     return {
-        "status": "healthy" if db_status == "healthy" else "degraded",
+        "status": overall,
         "checks": {
             "database": db_status,
-            "redis": "healthy",  # Would check Redis
-            "cli": "healthy",    # Would check CLI
-            "storage": "healthy",
+            "redis": redis_status,
+            "cli": cli_status,
+            "storage": storage_status,
         },
-        "version": "0.1.0",
+        "version": app_settings.APP_VERSION,
     }

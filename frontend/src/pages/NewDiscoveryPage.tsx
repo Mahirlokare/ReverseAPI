@@ -3,7 +3,7 @@ import { useForm, FieldErrors } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { z } from 'zod'
 import { useMutation, useQuery } from '@tanstack/react-query'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { api } from '../lib/api'
 import { Button } from '../components/ui/Button'
 import { Input } from '../components/ui/Input'
@@ -74,6 +74,9 @@ interface AIProvider {
 
 export function NewDiscoveryPage() {
   const navigate = useNavigate()
+  const { projectId: routeProjectId } = useParams<{ projectId?: string }>()
+  const [searchParams] = useSearchParams()
+  const preselectedProjectId = routeProjectId || searchParams.get('project_id') || ''
   const [step, setStep] = useState(1)
 
   const { data: projects } = useQuery({
@@ -115,7 +118,7 @@ export function NewDiscoveryPage() {
     defaultValues: {
       target_url: '',
       task: '',
-      project_id: '',
+      project_id: preselectedProjectId,
       mode: ExecutionMode.AGENT,
       output_language: OutputLanguage.TYPESCRIPT,
       browser_provider: BrowserProvider.PLAYWRIGHT,

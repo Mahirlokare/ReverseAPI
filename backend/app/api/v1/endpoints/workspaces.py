@@ -192,8 +192,13 @@ async def invite_member(
     if not member_result.scalar_one_or_none():
         raise HTTPException(status_code=403, detail="Not authorized to invite members")
 
-    # Check if user exists
-    user_result = await db.execute(select(User).where(User.email == invite_data.email))
+    # Prevent privilege escalation: only workspace owner cannot be cloned via invite
+    if invite_data.role == UserRole.OWNER:
+        raise HTTPException(status_code=403, detail="Cannot invite a member with the owner role")
+
+    # Check if user exists (case-insensitive)
+    normalized_email = str(invite_data.email).strip().lower()
+    user_result = await db.execute(select(User).where(func.lower(User.email) == normalized_email))
     user = user_result.scalar_one_or_none()
     if not user:
         raise HTTPException(status_code=404, detail="User not found")

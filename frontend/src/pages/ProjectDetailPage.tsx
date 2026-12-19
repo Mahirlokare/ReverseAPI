@@ -1,6 +1,8 @@
+import { useState, useEffect } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { NavLink } from 'react-router-dom'
+import toast from 'react-hot-toast'
 import { api } from '../lib/api'
 import { Card, CardHeader, CardTitle, CardContent, CardFooter } from '../components/ui/Card'
 import { Badge } from '../components/ui/Badge'
@@ -10,7 +12,7 @@ import { Select } from '../components/ui/Select'
 import { Textarea } from '../components/ui/Textarea'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '../components/ui/Tabs'
 import { LoadingSpinner } from '../components/ui/LoadingSpinner'
-import { formatDate, cn } from '../lib/utils'
+import { formatDate, formatDuration, cn } from '../lib/utils'
 import {
   FolderKanban,
   PlayCircle,
@@ -92,6 +94,12 @@ interface Client {
 export function ProjectDetailPage() {
   const { projectId } = useParams<{ projectId: string }>()
   const navigate = useNavigate()
+  const queryClient = useQueryClient()
+  const [activeTab, setActiveTab] = useState('overview')
+  const [editName, setEditName] = useState('')
+  const [editDescription, setEditDescription] = useState('')
+  const [editMode, setEditMode] = useState('agent')
+  const [editLanguage, setEditLanguage] = useState('typescript')
 
   const { data: project, isLoading: projectLoading } = useQuery({
     queryKey: ['projects', projectId],
@@ -100,6 +108,33 @@ export function ProjectDetailPage() {
       return response.data
     },
     enabled: !!projectId,
+  })
+
+  useEffect(() => {
+    if (project) {
+      setEditName(project.name)
+      setEditDescription(project.description || '')
+      setEditMode(project.default_execution_mode)
+      setEditLanguage(project.default_output_language)
+    }
+  }, [project])
+
+  const updateProjectMutation = useMutation({
+    mutationFn: () =>
+      api.put(`/projects/${projectId}`, {
+        name: editName.trim(),
+        description: editDescription.trim() || null,
+        default_execution_mode: editMode,
+        default_output_language: editLanguage,
+      }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['projects', projectId] })
+      queryClient.invalidateQueries({ queryKey: ['projects'] })
+      toast.success('Project settings saved')
+    },
+    onError: (err: any) => {
+      toast.error(err?.response?.data?.detail || 'Failed to save project settings')
+    },
   })
 
   const { data: runs } = useQuery({
@@ -263,7 +298,7 @@ export function ProjectDetailPage() {
       </div>
 
       {/* Tabs */}
-      <Tabs defaultValue="overview" className="w-full">
+      <Tabs value={activeTab} onValueChange={setActiveTab} className="w-full">
         <TabsList className="grid w-full grid-cols-3 md:grid-cols-6">
           {projectTabs.map((tab) => (
             <TabsTrigger key={tab.id} value={tab.id} className="gap-2">
@@ -332,7 +367,7 @@ export function ProjectDetailPage() {
                     <span>Start New Discovery</span>
                   </Button>
                 </NavLink>
-                <Button variant="outline" className="w-full justify-start gap-3" onClick={() => navigate(`/projects/${project.id}/settings`)}>
+                <Button variant="outline" className="w-full justify-start gap-3" onClick={() => setActiveTab('settings')}>
                   <Settings className="h-4 w-4" />
                   <span>Project Settings</span>
                 </Button>
@@ -403,7 +438,7 @@ export function ProjectDetailPage() {
                           </Badge>
                         </td>
                         <td className="p-4 hidden md:table-cell text-sm text-muted-foreground">
-                          {run.duration_seconds ? formatDate(run.finished_at || '') : 'Running...'}
+                          {run.duration_seconds ? formatDuration(run.duration_seconds) : run.finished_at ? '—' : 'Running...'}
                         </td>
                         <td className="p-4 hidden lg:table-cell text-sm text-muted-foreground">{run.endpoint_count}</td>
                         <td className="p-4 hidden lg:table-cell text-sm text-muted-foreground">{run.client_count}</td>
@@ -501,7 +536,7 @@ export function ProjectDetailPage() {
                     <tbody>
                       {captures?.map((cap) => (
                         <tr key={cap.id} className="border-b border-border/50 hover:bg-accent/50 transition-colors">
-                          <td className="p-4 font-medium">{cap.file_path.split('/').pop()}</td>
+                          <td className="p-4 font-medium">{cap.file_path.split(/[\\/]/).pop()}</td>
                           <td className="p-4 text-sm text-muted-foreground">{cap.target_domain || '—'}</td>
                           <td className="p-4 text-sm text-muted-foreground">{cap.request_count}</td>
                           <td className="p-4 text-sm text-muted-foreground">{cap.file_size ? (cap.file_size / 1024).toFixed(1) + ' KB' : '—'}</td>
@@ -582,25 +617,31 @@ export function ProjectDetailPage() {
               <CardTitle>Project Settings</CardTitle>
             </CardHeader>
             <CardContent>
-              <form className="space-y-6">
+              <form
+                className="space-y-6"
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  updateProjectMutation.mutate()
+                }}
+              >
                 <div className="grid gap-4 md:grid-cols-2">
                   <div>
                     <label className="block text-sm font-medium mb-1">Project Name</label>
-                    <Input defaultValue={project.name} disabled />
+                    <Input value={editName} onChange={(e) => setEditName(e.target.value)} required />
                   </div>
                   <div>
                     <label className="block text-sm font-medium mb-1">Target Website</label>
-                    <Input defaultValue={project.target_website} disabled />
+                    <Input value={project.target_website} disabled />
                   </div>
                 </div>
                 <div>
                   <label className="block text-sm font-medium mb-1">Description</label>
-                  <Textarea defaultValue={project.description || ''} disabled rows={3} />
+                  <Textarea value={editDescription} onChange={(e) => setEditDescription(e.target.value)} rows={3} />
                 </div>
                 <div className="grid gap-4 md:grid-cols-2">
                   <div>
                     <label className="block text-sm font-medium mb-1">Default Execution Mode</label>
-                    <Select defaultValue={project.default_execution_mode} disabled>
+                    <Select value={editMode} onChange={(e) => setEditMode(e.target.value)}>
                       <option value="agent">Agent</option>
                       <option value="manual">Manual</option>
                       <option value="engineer">Engineer</option>
@@ -608,7 +649,7 @@ export function ProjectDetailPage() {
                   </div>
                   <div>
                     <label className="block text-sm font-medium mb-1">Default Output Language</label>
-                    <Select defaultValue={project.default_output_language} disabled>
+                    <Select value={editLanguage} onChange={(e) => setEditLanguage(e.target.value)}>
                       <option value="typescript">TypeScript</option>
                       <option value="python">Python</option>
                       <option value="javascript">JavaScript</option>
@@ -616,7 +657,7 @@ export function ProjectDetailPage() {
                   </div>
                 </div>
                 <div className="flex justify-end">
-                  <Button variant="outline">Save Changes</Button>
+                  <Button type="submit" loading={updateProjectMutation.isPending}>Save Changes</Button>
                 </div>
               </form>
             </CardContent>

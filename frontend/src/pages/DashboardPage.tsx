@@ -84,7 +84,7 @@ export function DashboardPage() {
       icon: FolderKanban,
       color: 'text-blue-500',
       bgColor: 'bg-blue-500/10',
-      trend: '+12%',
+      trend: `${stats?.total_endpoints ?? 0} endpoints`,
       trendIcon: ArrowUpRight,
     },
     {
@@ -93,7 +93,7 @@ export function DashboardPage() {
       icon: PlayCircle,
       color: 'text-green-500',
       bgColor: 'bg-green-500/10',
-      trend: '+8%',
+      trend: `${stats?.total_captures ?? 0} captures`,
       trendIcon: ArrowUpRight,
     },
     {
@@ -102,7 +102,7 @@ export function DashboardPage() {
       icon: CheckCircle,
       color: 'text-emerald-500',
       bgColor: 'bg-emerald-500/10',
-      trend: '+2%',
+      trend: `${stats?.successful_runs ?? 0} passed / ${stats?.failed_runs ?? 0} failed`,
       trendIcon: ArrowUpRight,
     },
     {

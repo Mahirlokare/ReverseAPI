@@ -2,7 +2,7 @@ import pytest
 
 
 @pytest.mark.asyncio
-async def test_health_endpoints(client):
+async def test_health_endpoints(client, auth_user):
     res = await client.get("/health")
     assert res.status_code == 200
     assert res.json()["status"] == "healthy"
@@ -10,7 +10,10 @@ async def test_health_endpoints(client):
     res_api = await client.get("/api/v1/health/")
     assert res_api.status_code == 200
 
-    res_stats = await client.get("/api/v1/health/stats")
+    unauth_stats = await client.get("/api/v1/health/stats")
+    assert unauth_stats.status_code == 401
+
+    res_stats = await client.get("/api/v1/health/stats", headers=auth_user["headers"])
     assert res_stats.status_code == 200
     data = res_stats.json()
     assert "total_projects" in data

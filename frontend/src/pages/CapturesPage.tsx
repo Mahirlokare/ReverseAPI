@@ -1,14 +1,15 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import { api } from '../lib/api'
 import { Button } from '../components/ui/Button'
 import { Input } from '../components/ui/Input'
+import { Select } from '../components/ui/Select'
 import { Card, CardContent } from '../components/ui/Card'
 import { Badge } from '../components/ui/Badge'
 import { LoadingSpinner } from '../components/ui/LoadingSpinner'
 import { formatDate, formatFileSize } from '../lib/utils'
-import { Search, Database, Download, Upload, Trash2, ChevronLeft, ChevronRight, Eye, Code } from 'lucide-react'
+import { Search, Database, Download, Upload, Trash2, ChevronLeft, ChevronRight, Eye, Code, X } from 'lucide-react'
 import toast from 'react-hot-toast'
 
 interface Capture {
@@ -35,21 +36,105 @@ interface PaginatedResponse<T> {
   total_pages: number
 }
 
+const getBasename = (filePath: string) => filePath.split(/[\\/]/).pop() || filePath
+
+const ENGINEER_LANGUAGES = [
+  'python',
+  'typescript',
+  'javascript',
+  'go',
+  'java',
+  'csharp',
+  'php',
+  'ruby',
+  'c',
+  'powershell',
+]
+
 export function CapturesPage() {
   const navigate = useNavigate()
+  const [searchParams] = useSearchParams()
+  const projectIdFilter = searchParams.get('project_id')
   const queryClient = useQueryClient()
   const [search, setSearch] = useState('')
   const [page, setPage] = useState(1)
+  const [uploadProjectId, setUploadProjectId] = useState(projectIdFilter || '')
+  const [engineerLanguage, setEngineerLanguage] = useState('python')
+  const [selectedCapture, setSelectedCapture] = useState<Capture | null>(null)
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
   const pageSize = 20
 
+  const { data: projectsData } = useQuery({
+    queryKey: ['projects', 'for-capture-upload'],
+    queryFn: async () => {
+      const response = await api.get<{ items: { id: string; name: string }[] }>('/projects?page_size=50')
+      return response.data.items
+    },
+  })
+
+  const uploadMutation = useMutation({
+    mutationFn: async (file: File) => {
+      const targetProjectId = uploadProjectId || projectIdFilter || projectsData?.[0]?.id
+      if (!targetProjectId) {
+        throw new Error('Create a project first before uploading a HAR capture.')
+      }
+      const formData = new FormData()
+      formData.append('project_id', targetProjectId)
+      formData.append('file', file)
+      return api.post('/captures/upload', formData, {
+        headers: { 'Content-Type': 'multipart/form-data' },
+      })
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['captures'] })
+      queryClient.invalidateQueries({ queryKey: ['endpoints'] })
+      toast.success('HAR capture uploaded, filtered, and sanitized')
+    },
+    onError: (err: any) => {
+      toast.error(err?.response?.data?.detail || err?.message || 'Failed to upload HAR file')
+    },
+  })
+
+  const engineerMutation = useMutation({
+    mutationFn: async ({ capture, language }: { capture: Capture; language: string }) => {
+      const response = await api.post(`/captures/${capture.id}/engineer?output_language=${encodeURIComponent(language)}`)
+      return response.data
+    },
+    onSuccess: (run: any) => {
+      toast.success('Engineer Mode regeneration started!')
+      navigate(`/runs/${run.id}`)
+    },
+    onError: (err: any) => {
+      toast.error(err?.response?.data?.detail || 'Failed to start Engineer Mode run')
+    },
+  })
+
+  const downloadCapture = async (capture: Capture) => {
+    try {
+      const response = await api.get(`/captures/${capture.id}/download`, { responseType: 'blob' })
+      const url = window.URL.createObjectURL(new Blob([response.data], { type: 'application/json' }))
+      const link = document.createElement('a')
+      link.href = url
+      link.download = `capture-${capture.id}.har`
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      window.URL.revokeObjectURL(url)
+      toast.success('Sanitized HAR downloaded')
+    } catch (err: any) {
+      toast.error(err?.response?.data?.detail || 'Failed to download capture')
+    }
+  }
+
   const { data, isLoading } = useQuery({
-    queryKey: ['captures', { search, page }],
+    queryKey: ['captures', { search, page, projectIdFilter }],
     queryFn: async () => {
       const params = new URLSearchParams({
         page: page.toString(),
         page_size: pageSize.toString(),
       })
       if (search) params.append('search', search)
+      if (projectIdFilter) params.append('project_id', projectIdFilter)
       const response = await api.get<PaginatedResponse<Capture>>(`/captures?${params}`)
       return response.data
     },
@@ -76,10 +161,36 @@ export function CapturesPage() {
           <h1 className="text-3xl font-bold tracking-tight">Captures & HAR</h1>
           <p className="text-muted-foreground mt-1">Manage captured network traffic</p>
         </div>
-        <div className="flex gap-2">
-          <Button variant="outline" onClick={() => {}} disabled>
+        <div className="flex flex-wrap gap-2 items-center">
+          {projectsData && projectsData.length > 1 && (
+            <Select
+              value={uploadProjectId || projectIdFilter || projectsData[0]?.id || ''}
+              onChange={(e) => setUploadProjectId(e.target.value)}
+              className="w-48"
+            >
+              {projectsData.map((p) => (
+                <option key={p.id} value={p.id}>{p.name}</option>
+              ))}
+            </Select>
+          )}
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".har,.json"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0]
+              if (file) uploadMutation.mutate(file)
+              e.target.value = ''
+            }}
+          />
+          <Button
+            variant="outline"
+            onClick={() => fileInputRef.current?.click()}
+            disabled={uploadMutation.isPending}
+          >
             <Upload className="h-4 w-4 mr-2" />
-            Import HAR
+            {uploadMutation.isPending ? 'Uploading...' : 'Import HAR'}
           </Button>
         </div>
       </div>
@@ -111,7 +222,7 @@ export function CapturesPage() {
               <Database className="mx-auto h-12 w-12 text-muted-foreground/50 mb-4" />
               <h3 className="text-lg font-medium mb-2">No captures found</h3>
               <p className="text-muted-foreground mb-4">
-                {search ? 'Try adjusting your search' : 'Run a discovery to capture network traffic'}
+                {search ? 'Try adjusting your search' : 'Run a discovery or import a HAR file to inspect traffic'}
               </p>
             </div>
           ) : (
@@ -134,7 +245,7 @@ export function CapturesPage() {
                   {captures.map((capture: Capture) => (
                     <tr key={capture.id} className="border-b border-border/50 hover:bg-accent/50 transition-colors">
                       <td className="p-4">
-                        <p className="font-medium truncate max-w-xs">{capture.file_path.split('/').pop()}</p>
+                        <p className="font-medium truncate max-w-xs">{getBasename(capture.file_path)}</p>
                         {capture.run_id && (
                           <p className="text-xs text-muted-foreground">Run: {capture.run_id.slice(0, 8)}</p>
                         )}
@@ -166,14 +277,21 @@ export function CapturesPage() {
                       <td className="p-4 text-sm text-muted-foreground">{formatDate(capture.created_at)}</td>
                       <td className="p-4 text-right">
                         <div className="flex items-center justify-end gap-2">
-                          <Button variant="ghost" size="icon" onClick={() => {}} title="Download">
+                          <Button variant="ghost" size="icon" onClick={() => downloadCapture(capture)} title="Download Sanitized HAR">
                             <Download className="h-4 w-4" />
                           </Button>
-                          <Button variant="ghost" size="icon" onClick={() => navigate(`/captures/${capture.id}`)} title="View Details">
+                          <Button variant="ghost" size="icon" onClick={() => setSelectedCapture(capture)} title="View Details">
                             <Eye className="h-4 w-4" />
                           </Button>
-                          <Button variant="ghost" size="icon" onClick={() => {}} title="Engineer Client" disabled={!capture.compatibility_status || capture.compatibility_status === 'incompatible'}>
-                            <Code className="h-4 w-4" />
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() => engineerMutation.mutate({ capture, language: engineerLanguage })}
+                            title="Regenerate Client in Engineer Mode"
+                            disabled={!capture.compatibility_status || capture.compatibility_status === 'incompatible' || engineerMutation.isPending}
+                          >
+                            <Code className="h-3.5 w-3.5 mr-1" />
+                            Engineer Mode
                           </Button>
                           <Button variant="ghost" size="icon" onClick={() => {
                             if (confirm('Delete this capture?')) deleteMutation.mutate(capture.id)
@@ -207,6 +325,56 @@ export function CapturesPage() {
           )}
         </CardContent>
       </Card>
+
+      {/* Capture Summary Modal */}
+      {selectedCapture && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={() => setSelectedCapture(null)}>
+          <div className="w-full max-w-xl rounded-xl border border-border bg-background shadow-2xl overflow-hidden" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between border-b border-border px-5 py-4">
+              <div>
+                <h2 className="text-lg font-semibold truncate">{getBasename(selectedCapture.file_path)}</h2>
+                <p className="text-xs text-muted-foreground">{selectedCapture.target_domain || 'Unknown domain'} • {selectedCapture.request_count} API requests</p>
+              </div>
+              <Button variant="ghost" size="icon" onClick={() => setSelectedCapture(null)}>
+                <X className="h-4 w-4" />
+              </Button>
+            </div>
+            <div className="p-5 space-y-4 text-sm">
+              <div>
+                <p className="text-muted-foreground mb-1 font-medium">Host Distribution</p>
+                <pre className="bg-muted rounded p-3 text-xs overflow-x-auto">{JSON.stringify(selectedCapture.host_distribution || {}, null, 2)}</pre>
+              </div>
+              <div>
+                <p className="text-muted-foreground mb-1 font-medium">Methods Distribution</p>
+                <pre className="bg-muted rounded p-3 text-xs overflow-x-auto">{JSON.stringify(selectedCapture.methods_distribution || {}, null, 2)}</pre>
+              </div>
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-2">
+                <Button variant="outline" onClick={() => navigate(`/endpoints?project_id=${selectedCapture.project_id}`)}>
+                  View Project Endpoints
+                </Button>
+                <Select
+                  value={engineerLanguage}
+                  onChange={(e) => setEngineerLanguage(e.target.value)}
+                  className="w-36"
+                >
+                  {ENGINEER_LANGUAGES.map((lang) => (
+                    <option key={lang} value={lang}>
+                      {lang.charAt(0).toUpperCase() + lang.slice(1)}
+                    </option>
+                  ))}
+                </Select>
+                <Button
+                  onClick={() => engineerMutation.mutate({ capture: selectedCapture, language: engineerLanguage })}
+                  disabled={engineerMutation.isPending}
+                >
+                  <Code className="h-4 w-4 mr-2" />
+                  Engineer Mode
+                </Button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

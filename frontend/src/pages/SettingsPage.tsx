@@ -116,15 +116,17 @@ export function SettingsPage() {
     onError: () => toast.error('Failed to save preferences'),
   })
 
-  const _addProviderMutation = useMutation({
-    mutationFn: (data: { provider: string; model_id: string; display_name?: string; provider_settings?: Record<string, unknown> }) =>
-      api.post('/ai-providers', data),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['ai-providers'] })
-      toast.success('Provider added')
-    },
-    onError: () => toast.error('Failed to add provider'),
-  })
+  const runHealthCheck = async () => {
+    try {
+      const res = await api.get('/settings/health')
+      const checks = res.data?.checks || {}
+      toast.success(
+        `Status: ${res.data?.status} (DB: ${checks.database}, Redis: ${checks.redis}, CLI: ${checks.cli})`
+      )
+    } catch {
+      toast.error('Failed to run provider health check')
+    }
+  }
 
   const tabs = [
     { id: 'general', label: 'General', icon: Settings },
@@ -247,7 +249,7 @@ export function SettingsPage() {
               <CardDescription>Irreversible actions</CardDescription>
             </CardHeader>
             <CardContent>
-              <Button variant="destructive" onClick={() => {}}>Delete Account</Button>
+              <Button variant="destructive" disabled title="Account deletion endpoint not yet enabled">Delete Account (Unavailable)</Button>
             </CardContent>
           </Card>
         </TabsContent>
@@ -260,15 +262,15 @@ export function SettingsPage() {
                 <CardTitle>AI Provider Configurations</CardTitle>
                 <CardDescription>Configure AI providers for client generation</CardDescription>
               </div>
-              <Button onClick={() => {}}>Add Provider</Button>
+              <Button onClick={runHealthCheck} variant="outline">Check Health</Button>
             </CardHeader>
             <CardContent>
               {aiProviders?.length === 0 ? (
                 <div className="text-center py-8">
                   <Brain className="mx-auto h-12 w-12 text-muted-foreground/50 mb-4" />
                   <h3 className="text-lg font-medium mb-2">No AI providers configured</h3>
-                  <p className="text-muted-foreground mb-4">Add an AI provider to enable client generation</p>
-                  <Button onClick={() => {}}>Add Provider</Button>
+                  <p className="text-muted-foreground mb-4">Configure provider keys in backend .env to enable client generation</p>
+                  <Button onClick={runHealthCheck} variant="outline">Check Provider Health</Button>
                 </div>
               ) : (
                 <div className="space-y-4">
@@ -295,8 +297,7 @@ export function SettingsPage() {
                         ) : (
                           <Badge variant="secondary">Disabled</Badge>
                         )}
-                        <Button variant="ghost" size="icon">Edit</Button>
-                        <Button variant="ghost" size="icon" onClick={() => {}}>Test</Button>
+                        <Button variant="ghost" size="sm" onClick={runHealthCheck}>Test</Button>
                       </div>
                     </div>
                   ))}
@@ -338,8 +339,7 @@ export function SettingsPage() {
                           {provider.is_available ? 'Available' : 'Unavailable'}
                         </Badge>
                         <Badge variant="outline">{provider.health_status || 'Unknown'}</Badge>
-                        <Button variant="ghost" size="icon">Configure</Button>
-                        <Button variant="ghost" size="icon" onClick={() => {}}>Test</Button>
+                        <Button variant="ghost" size="sm" onClick={runHealthCheck}>Test</Button>
                       </div>
                     </div>
                   ))}
@@ -500,7 +500,7 @@ export function SettingsPage() {
               <CardDescription>Manage your API keys for programmatic access</CardDescription>
             </CardHeader>
             <CardContent>
-              <Button variant="outline" onClick={() => {}}>Generate API Key</Button>
+              <Button variant="outline" disabled title="Programmatic API keys are not yet enabled on this staging instance">Generate API Key (Unavailable)</Button>
             </CardContent>
           </Card>
         </TabsContent>

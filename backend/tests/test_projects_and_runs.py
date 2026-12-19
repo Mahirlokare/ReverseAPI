@@ -45,7 +45,7 @@ async def test_projects_crud_and_runs(client, auth_user):
         headers=headers,
         json={
             "project_id": project_id,
-            "target_url": "https://api.example.com/products",
+            "target_url": "https://httpbin.org/get",
             "task": "Discover the product search API with pagination",
             "mode": "agent",
             "output_language": "typescript",

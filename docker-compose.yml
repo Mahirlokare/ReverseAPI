@@ -6,9 +6,9 @@ services:
     image: postgres:16-alpine
     container_name: reverse-api-engineer-postgres
     environment:
-      POSTGRES_DB: reverse_api_engineer
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: ${POSTGRES_DB:-reverse_api_engineer}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
     volumes:
       - postgres_data:/var/lib/postgresql/data
     ports:
@@ -44,12 +44,18 @@ services:
       dockerfile: Dockerfile
     container_name: reverse-api-engineer-backend
     environment:
-      - DATABASE_URL=postgresql+asyncpg://postgres:postgres@postgres:5432/reverse_api_engineer
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-reverse_api_engineer}
+      - SYNC_DATABASE_URL=postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-reverse_api_engineer}
       - REDIS_URL=redis://redis:6379/0
       - CELERY_BROKER_URL=redis://redis:6379/1
       - CELERY_RESULT_BACKEND=redis://redis:6379/2
-      - ENVIRONMENT=development
-      - DEBUG=true
+      - STORAGE_ROOT=/app/storage
+      - SECRET_KEY=${SECRET_KEY:-reverse-api-engineer-jwt-secret-key-development-mode-min-32-chars}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
+      - ENVIRONMENT=${ENVIRONMENT:-development}
+      - DEBUG=${DEBUG:-true}
     volumes:
       - ./backend:/app
       - artifact_storage:/app/storage
@@ -71,12 +77,18 @@ services:
       dockerfile: Dockerfile
     container_name: reverse-api-engineer-celery
     environment:
-      - DATABASE_URL=postgresql+asyncpg://postgres:postgres@postgres:5432/reverse_api_engineer
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-reverse_api_engineer}
+      - SYNC_DATABASE_URL=postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-reverse_api_engineer}
       - REDIS_URL=redis://redis:6379/0
       - CELERY_BROKER_URL=redis://redis:6379/1
       - CELERY_RESULT_BACKEND=redis://redis:6379/2
-      - ENVIRONMENT=development
-      - DEBUG=true
+      - STORAGE_ROOT=/app/storage
+      - SECRET_KEY=${SECRET_KEY:-reverse-api-engineer-jwt-secret-key-development-mode-min-32-chars}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
+      - ENVIRONMENT=${ENVIRONMENT:-development}
+      - DEBUG=${DEBUG:-true}
     volumes:
       - ./backend:/app
       - artifact_storage:/app/storage
@@ -87,7 +99,7 @@ services:
         condition: service_healthy
     networks:
       - reverse-api-network
-    command: celery -A app.workers.celery_app worker --loglevel=info --concurrency=3
+    command: celery -A app.worker.celery_app worker --loglevel=info --concurrency=3
 
   # Celery Beat (scheduler)
   celery-beat:
@@ -96,12 +108,18 @@ services:
       dockerfile: Dockerfile
     container_name: reverse-api-engineer-celery-beat
     environment:
-      - DATABASE_URL=postgresql+asyncpg://postgres:postgres@postgres:5432/reverse_api_engineer
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-reverse_api_engineer}
+      - SYNC_DATABASE_URL=postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-reverse_api_engineer}
       - REDIS_URL=redis://redis:6379/0
       - CELERY_BROKER_URL=redis://redis:6379/1
       - CELERY_RESULT_BACKEND=redis://redis:6379/2
-      - ENVIRONMENT=development
-      - DEBUG=true
+      - STORAGE_ROOT=/app/storage
+      - SECRET_KEY=${SECRET_KEY:-reverse-api-engineer-jwt-secret-key-development-mode-min-32-chars}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
+      - ENVIRONMENT=${ENVIRONMENT:-development}
+      - DEBUG=${DEBUG:-true}
     volumes:
       - ./backend:/app
     depends_on:
@@ -111,7 +129,7 @@ services:
         condition: service_healthy
     networks:
       - reverse-api-network
-    command: celery -A app.workers.celery_app beat --loglevel=info
+    command: celery -A app.worker.celery_app beat --loglevel=info
 
   # Frontend (React + Vite)
   frontend:
@@ -125,12 +143,12 @@ services:
       - ./frontend:/app
       - /app/node_modules
     ports:
-      - "5173:5173"
+      - "3000:3000"
     depends_on:
       - backend
     networks:
       - reverse-api-network
-    command: npm run dev -- --host 0.0.0.0
+    command: npm run dev -- --host 0.0.0.0 --port 3000
 
   # Playwright (for browser automation)
   playwright:

@@ -9,6 +9,7 @@ from sqlalchemy.orm import selectinload
 
 from app.core.database import get_db, get_db_context
 from app.core.security import get_current_active_user
+from app.core.url_security import validate_target_url as _validate_url
 from app.models import (
     User, Project, DiscoveryRun, RunStatus, ExecutionMode,
     RunEvent, RunLog, WorkspaceMember, UserRole
@@ -19,35 +20,14 @@ from app.api.v1.schemas import (
     PaginatedResponse,
 )
 from app.services.cli_service import cli_service
+from app.worker import cancel_run_task, dispatch_discovery_run
 
 router = APIRouter()
 
 
 def validate_target_url(url: str) -> None:
-    """Validate target URL and prevent SSRF attacks."""
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme not in ["http", "https"]:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Target URL must use HTTP or HTTPS protocol."
-        )
-    host = (parsed.hostname or "").lower()
-    if not host:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid hostname in target URL."
-        )
-    blocked_hosts = ["localhost", "127.0.0.1", "0.0.0.0", "::1", "169.254.169.254"]
-    if host in blocked_hosts or host.endswith(".local") or host.endswith(".internal"):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Navigation to restricted host '{host}' is prohibited."
-        )
-    if host.startswith("10.") or host.startswith("192.168.") or (host.startswith("172.") and 16 <= int(host.split(".")[1]) <= 31):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Navigation to private IP ranges is prohibited."
-        )
+    """Validate target URL and prevent SSRF attacks via centralized DNS-aware guard."""
+    _validate_url(url)
 
 
 @router.post("", response_model=RunResponse, status_code=status.HTTP_201_CREATED)
@@ -118,8 +98,8 @@ async def create_run(
     await db.commit()
     await db.refresh(run)
 
-    # Enqueue job
-    await cli_service.enqueue_run(str(run.id))
+    # Enqueue job via unified dispatcher (Celery when Redis reachable, else in-memory async)
+    await dispatch_discovery_run(str(run.id))
 
     return RunResponse.model_validate(run)
 
@@ -245,7 +225,8 @@ async def cancel_run(
                           RunStatus.ANALYZING_REQUESTS, RunStatus.GENERATING_CLIENT, RunStatus.VALIDATING_OUTPUT]:
         raise HTTPException(status_code=400, detail="Run cannot be cancelled in current state")
 
-    # Cancel via CLI service
+    # Signal Celery cancellation (if Redis active) and terminate any in-memory subprocess tree
+    cancel_run_task(str(run_id))
     await cli_service.cancel_run(str(run_id))
 
     run.status = RunStatus.CANCELLED
@@ -296,8 +277,8 @@ async def retry_run(
     await db.commit()
     await db.refresh(new_run)
 
-    # Enqueue new run
-    await cli_service.enqueue_run(str(new_run.id))
+    # Enqueue new run via unified dispatcher
+    await dispatch_discovery_run(str(new_run.id))
 
     return RunResponse.model_validate(new_run)
 
@@ -365,7 +346,43 @@ async def get_run_logs(
 
 @router.websocket("/{run_id}/ws")
 async def run_websocket_endpoint(websocket: WebSocket, run_id: UUID):
-    """Real-time live execution updates via WebSocket."""
+    """Authenticated real-time live execution updates via WebSocket."""
+    from app.core.security import decode_token
+
+    token = websocket.query_params.get("token")
+    if not token:
+        auth_header = websocket.headers.get("authorization", "")
+        if auth_header.lower().startswith("bearer "):
+            token = auth_header[7:].strip()
+
+    if not token:
+        await websocket.close(code=4401)
+        return
+
+    try:
+        payload = decode_token(token)
+        if payload.get("type") != "access" or not payload.get("sub"):
+            await websocket.close(code=4401)
+            return
+        user_id = UUID(str(payload["sub"]))
+    except Exception:
+        await websocket.close(code=4401)
+        return
+
+    async with get_db_context() as db:
+        auth_res = await db.execute(
+            select(DiscoveryRun)
+            .join(Project, DiscoveryRun.project_id == Project.id)
+            .join(WorkspaceMember, Project.workspace_id == WorkspaceMember.workspace_id)
+            .where(
+                DiscoveryRun.id == run_id,
+                WorkspaceMember.user_id == user_id,
+            )
+        )
+        if not auth_res.scalar_one_or_none():
+            await websocket.close(code=4403)
+            return
+
     await websocket.accept()
     last_status = None
     try:

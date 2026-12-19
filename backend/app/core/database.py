@@ -26,7 +26,7 @@ engine_kwargs = {
 }
 
 if is_sqlite:
-    engine_kwargs["connect_args"] = {"check_same_thread": False}
+    engine_kwargs["connect_args"] = {"check_same_thread": False, "timeout": 30}
     if settings.ENVIRONMENT == "test":
         engine_kwargs["poolclass"] = NullPool
 else:
@@ -39,6 +39,16 @@ else:
         engine_kwargs["poolclass"] = NullPool
 
 engine = create_async_engine(DATABASE_URL, **engine_kwargs)
+
+if is_sqlite:
+    from sqlalchemy import event
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _set_sqlite_pragma(dbapi_connection, _connection_record):
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA busy_timeout=30000")
+        cursor.close()
 
 async_session_maker = async_sessionmaker(
     engine,

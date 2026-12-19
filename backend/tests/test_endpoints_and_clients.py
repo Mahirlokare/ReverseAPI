@@ -13,7 +13,7 @@ async def test_endpoints_and_clients(client, auth_user, db_session):
         headers=headers,
         json={
             "name": "E-Commerce API",
-            "target_website": "https://store.example.com",
+            "target_website": "https://example.com",
             "workspace_id": str(auth_user["workspace"].id),
             "default_output_language": "python",
             "default_execution_mode": "agent",
@@ -74,13 +74,11 @@ async def test_endpoints_and_clients(client, auth_user, db_session):
     assert dl_res.headers["content-type"] == "application/zip"
     assert len(dl_res.content) > 0
 
-    # 4. Execute Client
+    # 4. Execute Client (Docker sandbox disabled by default -> honest 503, never fake 200)
     exec_res = await client.post(
         f"/api/v1/clients/{client_id}/execute?entry_point=api_client.py",
         headers=headers,
         json={"test": True},
     )
-    assert exec_res.status_code == 201
-    exec_data = exec_res.json()
-    assert exec_data["status"] == "completed"
-    assert exec_data["exit_code"] == 0
+    assert exec_res.status_code == 503
+    assert "sandbox" in exec_res.json()["detail"].lower()

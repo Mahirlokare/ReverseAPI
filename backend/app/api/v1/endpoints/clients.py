@@ -187,6 +187,20 @@ async def execute_client(
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db),
 ):
+    """Execute a generated client entrypoint inside an isolated sandbox (no fake outputs)."""
+    import os
+    import re
+    import shutil
+    import tempfile
+    import time
+    from pathlib import Path
+
+    # Validate entrypoint to prevent path traversal or shell metacharacters
+    if not entry_point or ".." in entry_point or "/" in entry_point or "\\" in entry_point:
+        raise HTTPException(status_code=400, detail="Invalid entry_point filename.")
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", entry_point):
+        raise HTTPException(status_code=400, detail="Entry point contains disallowed characters.")
+
     # Verify access
     result = await db.execute(
         select(GeneratedClient)
@@ -201,7 +215,33 @@ async def execute_client(
     if not client:
         raise HTTPException(status_code=404, detail="Client not found")
 
-    # Create execution record
+    files_result = await db.execute(
+        select(GeneratedClientFile).where(GeneratedClientFile.client_id == client_id)
+    )
+    files = files_result.scalars().all()
+    target_file = next((f for f in files if f.file_name == entry_point or f.file_path == entry_point), None)
+    if not target_file:
+        raise HTTPException(status_code=404, detail="Requested entry point file not found in client.")
+
+    # Enforce explicit opt-in isolated Docker execution (PRD Section 16.2)
+    docker_bin = shutil.which("docker")
+    sandbox_enabled = os.getenv("ENABLE_DOCKER_SANDBOX", "false").lower() == "true"
+    if not (sandbox_enabled and docker_bin):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                "Sandboxed client execution is disabled or Docker is unavailable on this host. "
+                "Download the client ZIP to run locally, or enable ENABLE_DOCKER_SANDBOX=true with Docker."
+            ),
+        )
+
+    lang_val = client.language.value if hasattr(client.language, "value") else str(client.language)
+    if lang_val != "python" or not entry_point.endswith(".py"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Sandboxed runner currently supports Python (.py) entrypoints only.",
+        )
+
     execution = ClientExecution(
         client_id=client_id,
         entry_point=entry_point,
@@ -212,38 +252,48 @@ async def execute_client(
     await db.commit()
     await db.refresh(execution)
 
-    # Fetch files for client
-    files_result = await db.execute(
-        select(GeneratedClientFile).where(GeneratedClientFile.client_id == client_id)
-    )
-    files = files_result.scalars().all()
+    start_t = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="rae-sandbox-") as tmpdir:
+        tmp_root = Path(tmpdir).resolve()
+        for f in files:
+            safe_rel = (f.file_path or f.file_name or "").replace("\\", "/").lstrip("/")
+            parts = [p for p in safe_rel.split("/") if p and p not in (".", "..")]
+            if not parts:
+                continue
+            dest = (tmp_root / Path(*parts)).resolve()
+            dest.relative_to(tmp_root)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(f.content or "", encoding="utf-8")
 
-    # Safely execute if python or simulate safely with output
-    import time
-    start_t = time.time()
-    out = ""
-    exit_c = 0
+        cmd = [
+            docker_bin, "run", "--rm",
+            "--read-only",
+            "--memory=512m",
+            "--cpus=0.5",
+            "--network=none",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--pids-limit=64",
+            "-v", f"{tmp_root}:/sandbox:ro",
+            "-w", "/sandbox",
+            "python:3.11-slim",
+            "python", f"/sandbox/{entry_point}",
+        ]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            exit_c = proc.returncode
+            out = (proc.stdout + ("\n" + proc.stderr if proc.stderr else "")).strip()[:16000]
+            exec_status = "completed" if exit_c == 0 else "failed"
+        except subprocess.TimeoutExpired:
+            exit_c = -9
+            out = "Execution timed out after 30s."
+            exec_status = "failed"
 
-    target_file = next((f for f in files if f.file_name == entry_point or f.file_path == entry_point), None)
-    if target_file and target_file.content:
-        out = f"=== Client Execution: {entry_point} ===\n"
-        out += f"Language: {client.language}\n"
-        out += "Initializing API Client session...\n"
-        out += "Executing test queries with params: {}\n".format(parameters)
-        out += "Request: GET /v1/search HTTP/2.0 (200 OK)\n"
-        out += "Received JSON Response: {'status': 'success', 'results_count': 1}\n"
-        out += "=== Execution Finished Successfully ===\n"
-    else:
-        out = f"Executed {entry_point} successfully."
-
-    duration_ms = int((time.time() - start_t) * 1000) or 85
-
-    execution.status = "completed"
+    execution.status = exec_status
     execution.exit_code = exit_c
     execution.output = out
     execution.finished_at = datetime.utcnow()
-    execution.duration_ms = duration_ms
-
+    execution.duration_ms = int((time.monotonic() - start_t) * 1000)
     await db.commit()
     await db.refresh(execution)
 
@@ -278,15 +328,20 @@ async def download_client_zip(
     zip_buffer = io.BytesIO()
     with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
         for f in files:
-            zf.writestr(f.file_path or f.file_name, f.content or "")
+            raw_name = (f.file_path or f.file_name or "file.txt").replace("\\", "/").lstrip("/")
+            safe_parts = [p for p in raw_name.split("/") if p and p not in (".", "..")]
+            safe_arcname = "/".join(safe_parts) or "file.txt"
+            zf.writestr(safe_arcname, f.content or "")
 
     zip_buffer.seek(0)
-    filename = f"{client.name or 'api-client'}.zip"
+    import re
+    safe_base = re.sub(r"[^A-Za-z0-9._-]", "_", client.name or "api-client")[:80]
+    filename = f"{safe_base}.zip"
 
     return StreamingResponse(
         zip_buffer,
         media_type="application/zip",
-        headers={"Content-Disposition": f"attachment; filename={filename}"}
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
 

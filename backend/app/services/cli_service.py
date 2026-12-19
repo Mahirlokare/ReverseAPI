@@ -1,7 +1,7 @@
 import asyncio
 import json
 import os
-import shutil
+import subprocess
 import urllib.parse
 from datetime import datetime
 from pathlib import Path
@@ -12,8 +12,11 @@ import structlog
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
+from app.cli_adapter import CLIEngineAdapter, resolve_cli_command, terminate_process_tree
 from app.core.config import settings
 from app.core.database import get_db_context
+from app.core.url_security import sanitize_text
+from app.services.har_parser import load_and_parse_har_file
 from app.models import (
     DiscoveryRun, RunStatus, RunEvent, RunLog,
     Capture, APIEndpoint, APIRequest, APIResponse,
@@ -58,16 +61,20 @@ class CLIService:
             await self._add_event(db, run, "execution_initialized", "Execution initialized")
             await self._add_log(db, run, "info", f"Started execution run {run_id}", "orchestrator")
 
-            work_dir = Path(settings.CLI_WORKING_DIR) / run_id
+            work_dir = Path(settings.STORAGE_ROOT) / "projects" / str(run.project_id) / "runs" / run_id
             work_dir.mkdir(parents=True, exist_ok=True)
             output_dir = work_dir / "output"
             output_dir.mkdir(parents=True, exist_ok=True)
 
-            cli_binary = shutil.which(settings.CLI_EXECUTABLE_PATH)
+            cmd_prefix = resolve_cli_command(settings.CLI_BINARY)
 
             try:
-                if cli_binary:
-                    await self._execute_real_cli(db, run, project, project_settings, work_dir, output_dir)
+                if cmd_prefix:
+                    await self._execute_real_cli(db, run, project, project_settings, work_dir, output_dir, cmd_prefix)
+                elif settings.ENVIRONMENT.lower() == "production":
+                    raise RuntimeError(
+                        "Reverse API Engineer CLI binary is not installed in the production environment."
+                    )
                 else:
                     await self._execute_simulated_cli(db, run, project, project_settings, work_dir, output_dir)
 
@@ -83,29 +90,83 @@ class CLIService:
                 if run_id in self.running_processes:
                     del self.running_processes[run_id]
 
-    async def _execute_real_cli(self, db, run, project, project_settings, work_dir: Path, output_dir: Path):
-        """Execute using the real Reverse API Engineer CLI binary."""
-        cmd = self._build_cli_command(run, project, project_settings, work_dir)
+    async def _execute_real_cli(
+        self,
+        db,
+        run,
+        project,
+        project_settings,
+        work_dir: Path,
+        output_dir: Path,
+        cmd_prefix: list[str] | None = None,
+    ):
+        """Execute using the real Reverse API Engineer CLI binary via CLIEngineAdapter isolation."""
+        adapter = CLIEngineAdapter(project_id=str(run.project_id), run_id=str(run.id))
+        resolved_prefix = cmd_prefix or resolve_cli_command(settings.CLI_BINARY)
+        if not resolved_prefix:
+            raise RuntimeError("Reverse API Engineer CLI binary is not available.")
+
+        lang_val = run.output_language.value if hasattr(run.output_language, "value") else str(run.output_language or "python")
+        browser_val = run.browser_provider.value if hasattr(run.browser_provider, "value") else None
+        mode_val = run.mode.value if hasattr(run.mode, "value") else str(run.mode)
+
+        if mode_val == "engineer":
+            cmd = [
+                *resolved_prefix,
+                "engineer",
+                "-p",
+                f"{run.task} (output language: {lang_val})",
+                "-o",
+                str(adapter.output_dir),
+                "--json-stream",
+            ]
+            if run.model in {
+                "claude-sonnet-5-5",
+                "claude-opus-4-6",
+                "claude-opus-5-5",
+                "claude-haiku-5-5",
+            }:
+                cmd.extend(["-m", run.model])
+        else:
+            headless = project_settings.headless_mode if project_settings else True
+            cmd = adapter.build_agent_command(
+                cmd_prefix=resolved_prefix,
+                target_url=run.target_url,
+                task_prompt=run.task,
+                language=lang_val,
+                browser_provider=browser_val,
+                sdk=run.ai_provider,
+                model=run.model,
+                headless=headless,
+            )
+
         await self._update_run_status(db, run, RunStatus.BROWSER_STARTING)
         await self._add_event(db, run, "browser_starting", "Starting browser provider")
         await self._add_log(db, run, "info", f"Executing CLI: {cmd[0]} with {len(cmd)-1} arguments", "cli")
 
-        process = await asyncio.create_subprocess_exec(
-            *cmd,
-            cwd=work_dir,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env={**os.environ, "PYTHONUNBUFFERED": "1"},
-        )
+        popen_kwargs: dict = {
+            "cwd": str(adapter.output_dir),
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.PIPE,
+            "env": adapter._build_env(),
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            popen_kwargs["start_new_session"] = True
+
+        process = await asyncio.create_subprocess_exec(*cmd, **popen_kwargs)
         self.running_processes[str(run.id)] = process
 
-        await self._monitor_process(db, run, process, work_dir)
+        secrets = adapter._secret_values()
+        stderr_lines = await self._monitor_process(db, run, process, work_dir, secrets=secrets)
         returncode = await process.wait()
 
         if returncode == 0:
             await self._handle_success(db, run, work_dir)
         else:
-            await self._handle_failure(db, run, work_dir, returncode)
+            stderr_summary = "\n".join(stderr_lines).strip()[:2000]
+            await self._handle_failure(db, run, work_dir, returncode, error_summary=stderr_summary)
 
     async def _execute_simulated_cli(self, db, run, project, project_settings, work_dir: Path, output_dir: Path):
         """Simulate execution for development/demo when CLI binary is not in PATH."""
@@ -391,70 +452,84 @@ run().catch(console.error);
             }, indent=2), encoding="utf-8")
 
     def _build_cli_command(self, run, project, project_settings, work_dir) -> list[str]:
-        """Build the CLI command based on run configuration."""
-        cmd = [settings.CLI_EXECUTABLE_PATH]
-
+        """Delegate CLI command construction to the canonical CLIEngineAdapter."""
+        adapter = CLIEngineAdapter(project_id=str(run.project_id), run_id=str(run.id))
+        cmd_prefix = resolve_cli_command(settings.CLI_BINARY) or [settings.CLI_BINARY]
+        lang_val = run.output_language.value if hasattr(run.output_language, "value") else str(run.output_language or "python")
+        browser_val = run.browser_provider.value if hasattr(run.browser_provider, "value") else None
         mode_val = run.mode.value if hasattr(run.mode, "value") else str(run.mode)
-        if mode_val == "agent":
-            cmd.extend(["agent", run.target_url])
-            cmd.extend(["--task", run.task])
-        elif mode_val == "engineer":
-            cmd.extend(["engineer"])
-        else:
-            cmd.extend(["agent", run.target_url])
-            cmd.extend(["--task", run.task])
 
-        cmd.extend(["--output", str(work_dir / "output")])
-        cmd.extend(["--format", "json"])
+        if mode_val == "engineer":
+            cmd = [
+                *cmd_prefix,
+                "engineer",
+                "-p",
+                f"{run.task} (output language: {lang_val})",
+                "-o",
+                str(adapter.output_dir),
+                "--json-stream",
+            ]
+            return cmd
 
-        if run.ai_provider:
-            cmd.extend(["--provider", run.ai_provider])
-        if run.model:
-            cmd.extend(["--model", run.model])
-        if run.output_language:
-            lang_val = run.output_language.value if hasattr(run.output_language, "value") else str(run.output_language)
-            cmd.extend(["--language", lang_val])
+        headless = project_settings.headless_mode if project_settings else True
+        return adapter.build_agent_command(
+            cmd_prefix=cmd_prefix,
+            target_url=run.target_url,
+            task_prompt=run.task,
+            language=lang_val,
+            browser_provider=browser_val,
+            sdk=run.ai_provider,
+            model=run.model,
+            headless=headless,
+        )
 
-        if project_settings and project_settings.headless_mode:
-            cmd.append("--headless")
+    async def _monitor_process(self, db, run, process, work_dir, secrets: list[str] | None = None) -> list[str]:
+        """Monitor process stdout/stderr, redact secrets, and update run status."""
+        stderr_lines: list[str] = []
 
-        return cmd
-
-    async def _monitor_process(self, db, run, process, work_dir):
-        """Monitor process output and update run status."""
         async def read_stream(stream, source):
             while True:
                 line = await stream.readline()
                 if not line:
                     break
-                decoded = line.decode(errors="ignore").strip()
+                decoded = sanitize_text(line.decode(errors="ignore").strip(), secrets)
                 if decoded:
-                    await self._add_log(db, run, "info", decoded, source)
+                    if source == "cli_stderr":
+                        stderr_lines.append(decoded[:500])
+                        if len(stderr_lines) > 200:
+                            stderr_lines.pop(0)
+                    await self._add_log(db, run, "error" if source == "cli_stderr" else "info", decoded, source)
                     try:
                         data = json.loads(decoded)
-                        if isinstance(data, dict) and "event" in data:
+                        if isinstance(data, dict) and ("event" in data or "type" in data):
                             await self._handle_cli_event(db, run, data)
                     except json.JSONDecodeError:
                         pass
 
         await asyncio.gather(
             read_stream(process.stdout, "cli"),
-            read_stream(process.stderr, "cli"),
+            read_stream(process.stderr, "cli_stderr"),
         )
+        return stderr_lines
 
     async def _handle_cli_event(self, db, run, event_data):
         """Handle structured events from CLI."""
-        event_type = event_data.get("event", "")
-        message = event_data.get("message", "")
+        event_type = event_data.get("event") or event_data.get("type") or "step_logged"
+        message = sanitize_text(str(event_data.get("message", "")))
 
         status_map = {
             "browser_started": RunStatus.BROWSER_STARTING,
+            "browser_starting": RunStatus.BROWSER_STARTING,
             "navigating": RunStatus.NAVIGATING,
             "interacting": RunStatus.INTERACTING,
             "capturing": RunStatus.CAPTURING_TRAFFIC,
+            "capturing_traffic": RunStatus.CAPTURING_TRAFFIC,
             "analyzing": RunStatus.ANALYZING_REQUESTS,
+            "analyzing_requests": RunStatus.ANALYZING_REQUESTS,
             "generating": RunStatus.GENERATING_CLIENT,
+            "generating_client": RunStatus.GENERATING_CLIENT,
             "validating": RunStatus.VALIDATING_OUTPUT,
+            "validating_output": RunStatus.VALIDATING_OUTPUT,
         }
 
         if event_type in status_map:
@@ -472,17 +547,21 @@ run().catch(console.error);
         if output_dir.exists():
             await self._parse_outputs(db, run, output_dir)
 
-    async def _handle_failure(self, db, run, work_dir, returncode):
-        """Handle failure."""
+    async def _handle_failure(self, db, run, work_dir, returncode, error_summary: str = ""):
+        """Handle failure and persist sanitized stderr summary."""
+        summary = sanitize_text(error_summary or f"Execution failed with exit code {returncode}")[:2000]
+        run.error_summary = summary
         await self._update_run_status(db, run, RunStatus.FAILED, exit_code=returncode)
-        await self._add_event(db, run, "failed", f"Execution failed with exit code {returncode}")
-        await self._add_log(db, run, "error", f"CLI process exited with code {returncode}", "cli")
+        await self._add_event(db, run, "failed", summary)
+        await self._add_log(db, run, "error", f"CLI process exited with code {returncode}: {summary}", "cli")
 
     async def _handle_error(self, db, run, error):
-        """Handle unexpected error."""
+        """Handle unexpected error and persist sanitized summary."""
+        summary = sanitize_text(str(error))[:2000]
+        run.error_summary = summary
         await self._update_run_status(db, run, RunStatus.FAILED)
-        await self._add_event(db, run, "error", f"Execution error: {error}")
-        await self._add_log(db, run, "error", str(error), "orchestrator")
+        await self._add_event(db, run, "error", f"Execution error: {summary}")
+        await self._add_log(db, run, "error", summary, "orchestrator")
 
     async def _handle_cancellation(self, db, run):
         """Handle cancellation."""
@@ -505,7 +584,7 @@ run().catch(console.error);
         event = RunEvent(
             run_id=run.id,
             event_type=event_type,
-            message=message,
+            message=sanitize_text(str(message)),
         )
         event.metadata = metadata or {}
         db.add(event)
@@ -515,49 +594,46 @@ run().catch(console.error);
         log = RunLog(
             run_id=run.id,
             level=level,
-            message=message,
+            message=sanitize_text(str(message)),
             source=source,
         )
         db.add(log)
         await db.commit()
 
     async def _parse_outputs(self, db, run, output_dir: Path):
-        """Parse CLI output files and persist to database."""
+        """Parse CLI output files using deterministic HAR filtering & secret redaction."""
         # 1. Parse HAR files
         har_files = list(output_dir.glob("*.har"))
         capture = None
         if har_files:
             har_path = har_files[0]
             target_dom = run.target_url.split("/")[2] if "://" in run.target_url else run.target_url
-            
-            # Read HAR
+
             try:
-                har_content = json.loads(har_path.read_text(encoding="utf-8"))
-                entries = har_content.get("log", {}).get("entries", [])
+                parsed_result = load_and_parse_har_file(har_path, default_host=target_dom)
             except Exception:
-                entries = []
+                parsed_result = {
+                    "api_request_count": 0,
+                    "methods_distribution": {},
+                    "host_distribution": {},
+                    "endpoints": [],
+                    "sanitized_har": {"log": {"version": "1.2", "entries": []}},
+                }
 
-            methods_dist: dict[str, int] = {}
-            hosts_dist: dict[str, int] = {}
-
-            for entry in entries:
-                req = entry.get("request", {})
-                m = req.get("method", "GET").upper()
-                u = req.get("url", "")
-                parsed = urllib.parse.urlparse(u)
-                h = parsed.netloc or target_dom
-
-                methods_dist[m] = methods_dist.get(m, 0) + 1
-                hosts_dist[h] = hosts_dist.get(h, 0) + 1
+            sanitized_path = output_dir / "sanitized.har"
+            sanitized_path.write_text(
+                json.dumps(parsed_result["sanitized_har"], indent=2),
+                encoding="utf-8",
+            )
 
             capture = Capture(
                 project_id=run.project_id,
                 run_id=run.id,
-                file_path=str(har_path),
-                file_size=har_path.stat().st_size,
-                request_count=len(entries),
-                host_distribution=hosts_dist,
-                methods_distribution=methods_dist,
+                file_path=str(sanitized_path),
+                file_size=sanitized_path.stat().st_size,
+                request_count=parsed_result["api_request_count"],
+                host_distribution=parsed_result["host_distribution"],
+                methods_distribution=parsed_result["methods_distribution"],
                 target_domain=target_dom,
                 is_sanitized=True,
                 compatibility_status="compatible",
@@ -565,74 +641,39 @@ run().catch(console.error);
             db.add(capture)
             await db.flush()
 
-            # Create Endpoints, Requests, Responses from HAR entries
-            endpoint_count = 0
-            for entry in entries:
-                req = entry.get("request", {})
-                res = entry.get("response", {})
-                raw_url = req.get("url", "")
-                parsed = urllib.parse.urlparse(raw_url)
-                method = req.get("method", "GET").upper()
-                path = parsed.path or "/"
-
-                # Deduplicate or record endpoint
-                name = f"{method} {path}"
+            for ep in parsed_result["endpoints"]:
                 endpoint = APIEndpoint(
                     project_id=run.project_id,
                     run_id=run.id,
                     capture_id=capture.id,
-                    name=name,
-                    method=method,
-                    path=path,
-                    full_url=raw_url,
-                    host=parsed.netloc or target_dom,
-                    status_code=res.get("status", 200),
+                    name=ep["name"],
+                    method=ep["method"],
+                    path=ep["path"],
+                    full_url=ep["full_url"],
+                    host=ep["host"],
+                    status_code=ep["status_code"],
                     source_website=run.target_url,
                     purpose=f"Captured from navigation for task: {run.task[:100]}",
                     confidence_level="high",
                 )
                 db.add(endpoint)
                 await db.flush()
-                endpoint_count += 1
 
-                # API Request record
-                headers_dict = {h["name"]: h["value"] for h in req.get("headers", [])}
-                query_dict = {q["name"]: q["value"] for q in req.get("queryString", [])}
-                post_data = req.get("postData")
-                body_val = None
-                if post_data and post_data.get("text"):
-                    try:
-                        body_val = json.loads(post_data["text"])
-                    except Exception:
-                        body_val = {"raw": post_data["text"][:500]}
-
-                api_req = APIRequest(
+                db.add(APIRequest(
                     endpoint_id=endpoint.id,
-                    headers=headers_dict,
-                    query_params=query_dict,
-                    body=body_val,
-                    content_type=req.get("headers", {}).get("Content-Type", "application/json") if isinstance(req.get("headers"), dict) else "application/json",
-                )
-                db.add(api_req)
-
-                # API Response record
-                res_content = res.get("content", {})
-                res_body = None
-                if res_content.get("text"):
-                    try:
-                        res_body = json.loads(res_content["text"])
-                    except Exception:
-                        res_body = {"raw": res_content["text"][:500]}
-
-                api_res = APIResponse(
+                    headers=ep["request_headers"],
+                    query_params=ep["query_params"],
+                    body=ep["request_body"],
+                    content_type=ep["request_content_type"],
+                ))
+                db.add(APIResponse(
                     endpoint_id=endpoint.id,
-                    status_code=res.get("status", 200),
-                    headers={h["name"]: h["value"] for h in res.get("headers", [])},
-                    body=res_body,
-                    content_type=res_content.get("mimeType", "application/json"),
-                    timing_ms=int(entry.get("time", 50)),
-                )
-                db.add(api_res)
+                    status_code=ep["status_code"],
+                    headers=ep["response_headers"],
+                    body=ep["response_body"],
+                    content_type=ep["response_content_type"],
+                    timing_ms=ep["timing_ms"],
+                ))
 
         # 2. Look for generated client directories
         client_dirs = [d for d in output_dir.iterdir() if d.is_dir() and d.name.startswith("generated-")]
@@ -691,12 +732,12 @@ run().catch(console.error);
         await db.commit()
 
     async def cancel_run(self, run_id: str) -> None:
-        """Cancel an ongoing run and terminate subprocess tree."""
+        """Cancel an ongoing run and terminate its full subprocess tree cross-platform."""
         if run_id in self.running_processes:
             process = self.running_processes[run_id]
             try:
-                process.terminate()
-                await asyncio.wait_for(process.wait(), timeout=3)
+                terminate_process_tree(process.pid)
+                await asyncio.wait_for(process.wait(), timeout=5)
             except (asyncio.TimeoutError, ProcessLookupError):
                 try:
                     process.kill()
@@ -724,12 +765,12 @@ run().catch(console.error);
 
     async def get_cli_version(self) -> str:
         """Get the CLI version or embedded fallback."""
-        cli_binary = shutil.which(settings.CLI_EXECUTABLE_PATH)
-        if not cli_binary:
+        cmd_prefix = resolve_cli_command(settings.CLI_BINARY)
+        if not cmd_prefix:
             return "1.0.0-embedded"
         try:
             process = await asyncio.create_subprocess_exec(
-                settings.CLI_EXECUTABLE_PATH, "--version",
+                *cmd_prefix, "--version",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
@@ -740,12 +781,12 @@ run().catch(console.error);
 
     async def list_supported_languages(self) -> list[str]:
         """Get supported output languages."""
-        cli_binary = shutil.which(settings.CLI_EXECUTABLE_PATH)
-        if not cli_binary:
+        cmd_prefix = resolve_cli_command(settings.CLI_BINARY)
+        if not cmd_prefix:
             return [lang.value for lang in OutputLanguage]
         try:
             process = await asyncio.create_subprocess_exec(
-                settings.CLI_EXECUTABLE_PATH, "languages", "--format", "json",
+                *cmd_prefix, "languages", "--format", "json",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
