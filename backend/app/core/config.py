@@ -81,7 +81,12 @@ class Settings(BaseSettings):
     PLAYWRIGHT_BROWSERS_PATH: str = ""
     BROWSER_PROVIDER: str = "playwright"
 
-    # AI Providers
+    # AI Providers & Free Local/OpenCode SDK defaults
+    RAE_SDK: str = "opencode"  # "opencode" (free default), "claude", "copilot", "cursor", "codex", "hermes"
+    RAE_OPENCODE_PROVIDER: str = "opencode"  # "opencode" or "ollama"
+    RAE_OPENCODE_MODEL: str = "big-pickle"
+    RAE_OPENCODE_BASE_URL: str = "http://127.0.0.1:4096"
+    RAE_OLLAMA_BASE_URL: str = "http://127.0.0.1:11434"
     ANTHROPIC_API_KEY: Optional[str] = None
     OPENAI_API_KEY: Optional[str] = None
     OPENROUTER_API_KEY: Optional[str] = None

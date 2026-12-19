@@ -65,8 +65,52 @@ class CLIEngineAdapter:
         self.isolated_home.mkdir(parents=True, exist_ok=True)
         self.reverse_api_home.mkdir(parents=True, exist_ok=True)
         self.output_dir.mkdir(parents=True, exist_ok=True)
+        self._write_isolated_config()
 
         self.last_stderr: str = ""
+
+    def _write_isolated_config(self) -> None:
+        """Write isolated per-run reverse-api config.json honoring configured free/paid SDK."""
+        configured_sdk = (getattr(settings, "RAE_SDK", None) or os.environ.get("RAE_SDK") or "opencode").strip().lower()
+        # Automatically fall back to free OpenCode if Claude is selected without an API key
+        if configured_sdk == "claude" and not (settings.ANTHROPIC_API_KEY or os.environ.get("ANTHROPIC_API_KEY")):
+            configured_sdk = "opencode"
+
+        opencode_provider = (
+            getattr(settings, "RAE_OPENCODE_PROVIDER", None)
+            or os.environ.get("RAE_OPENCODE_PROVIDER")
+            or "opencode"
+        ).strip()
+        opencode_model = (
+            getattr(settings, "RAE_OPENCODE_MODEL", None)
+            or os.environ.get("RAE_OPENCODE_MODEL")
+            or "big-pickle"
+        ).strip()
+        opencode_base_url = (
+            getattr(settings, "RAE_OPENCODE_BASE_URL", None)
+            or os.environ.get("RAE_OPENCODE_BASE_URL")
+            or "http://127.0.0.1:4096"
+        ).strip()
+        ollama_base_url = (
+            getattr(settings, "RAE_OLLAMA_BASE_URL", None)
+            or os.environ.get("RAE_OLLAMA_BASE_URL")
+            or "http://127.0.0.1:11434"
+        ).strip()
+
+        config_payload = {
+            "sdk": configured_sdk,
+            "agent_provider": "chrome-mcp",
+            "opencode_provider": opencode_provider,
+            "opencode_model": opencode_model,
+            "opencode_auto_start": True,
+            "opencode_base_url": opencode_base_url,
+            "ollama_auto_start": True,
+            "ollama_base_url": ollama_base_url,
+            "output_dir": str(self.output_dir),
+            "real_time_sync": True,
+        }
+        config_path = self.reverse_api_home / "config.json"
+        config_path.write_text(json.dumps(config_payload, indent=2), encoding="utf-8")
 
     def _secret_values(self) -> list[str]:
         secrets: list[str] = []
@@ -83,15 +127,23 @@ class CLIEngineAdapter:
             "HOME": str(self.isolated_home),
             "PYTHONUNBUFFERED": "1",
         }
-        # Windows requires USERPROFILE + system/temp vars for Python, Playwright, and sockets
+        # Windows requires USERPROFILE + system/temp/npm vars for Python, Playwright, and npx (OpenCode)
         if os.name == "nt":
             env["USERPROFILE"] = str(self.isolated_home)
-            for win_key in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP", "COMSPEC", "PATHEXT"):
+            for win_key in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP", "COMSPEC", "PATHEXT", "APPDATA", "LOCALAPPDATA"):
                 if win_key in os.environ:
                     env[win_key] = os.environ[win_key]
         else:
             env["XDG_CONFIG_HOME"] = str(self.isolated_home / ".config")
             env["XDG_DATA_HOME"] = str(self.isolated_home / ".local" / "share")
+
+        # Keep npm/npx cache inside isolated home so opencode-ai can start cleanly
+        env.setdefault("npm_config_cache", str(self.isolated_home / ".npm-cache"))
+
+        # Forward OpenCode / Ollama URLs & optional server auth if configured
+        for opt_key in ("OPENCODE_SERVER_PASSWORD", "OPENCODE_SERVER_USERNAME", "RAE_OLLAMA_BASE_URL"):
+            if opt_key in os.environ and os.environ[opt_key]:
+                env[opt_key] = os.environ[opt_key]
 
         if settings.PLAYWRIGHT_BROWSERS_PATH:
             env["PLAYWRIGHT_BROWSERS_PATH"] = settings.PLAYWRIGHT_BROWSERS_PATH

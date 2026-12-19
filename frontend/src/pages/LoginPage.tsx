@@ -3,10 +3,10 @@ import { Link, useNavigate } from 'react-router-dom'
 import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { z } from 'zod'
-import { Mail, Lock, Eye, EyeOff, AlertCircle } from 'lucide-react'
+import { Terminal, Eye, EyeOff } from 'lucide-react'
 import { Button } from '../components/ui/Button'
 import { Input } from '../components/ui/Input'
-import { Card, CardHeader, CardTitle, CardDescription, CardContent, CardFooter } from '../components/ui/Card'
+import { Card, CardHeader, CardTitle, CardDescription, CardContent } from '../components/ui/Card'
 import { useAuthStore } from '../lib/auth'
 import { api } from '../lib/api'
 import toast from 'react-hot-toast'
@@ -43,7 +43,6 @@ export function LoginPage() {
       const { access_token, refresh_token } = response.data
       setTokens({ access_token, refresh_token })
 
-      // Fetch user info
       const userResponse = await api.get('/auth/me')
       setUser(userResponse.data)
 
@@ -58,14 +57,14 @@ export function LoginPage() {
   }
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-muted/50 px-4">
-      <Card className="w-full max-w-md">
-        <CardHeader className="text-center">
-          <div className="mx-auto mb-4 h-12 w-12 rounded-xl bg-primary flex items-center justify-center">
-            <Mail className="h-7 w-7 text-primary-foreground" />
+    <div className="flex min-h-screen items-center justify-center bg-background auth-grid-bg px-4 py-12">
+      <Card className="w-full max-w-md border-border/80 shadow-2xl shadow-black/25 backdrop-blur-xl">
+        <CardHeader className="text-center pb-5">
+          <div className="mx-auto mb-4 h-12 w-12 rounded-xl bg-primary/15 ring-1 ring-primary/35 flex items-center justify-center">
+            <Terminal className="h-6 w-6 text-primary" />
           </div>
-          <CardTitle className="text-2xl">Welcome back</CardTitle>
-          <CardDescription>Sign in to your Reverse API Engineer account</CardDescription>
+          <CardTitle className="text-2xl">Reverse API Engineer</CardTitle>
+          <CardDescription>Sign in to your API discovery & SDK studio</CardDescription>
         </CardHeader>
         <CardContent>
           <form onSubmit={handleSubmit(onSubmit)} className="space-y-4">
@@ -92,7 +91,7 @@ export function LoginPage() {
               <button
                 type="button"
                 onClick={() => setShowPassword(!showPassword)}
-                className="absolute right-3 top-[38px] text-muted-foreground hover:text-foreground"
+                className="absolute right-3 top-[34px] text-muted-foreground hover:text-foreground transition-colors"
                 aria-label={showPassword ? 'Hide password' : 'Show password'}
               >
                 {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
@@ -107,7 +106,7 @@ export function LoginPage() {
           <div className="mt-6 text-center text-sm text-muted-foreground">
             Don't have an account?{' '}
             <Link to="/register" className="text-primary hover:underline font-medium">
-              Sign up
+              Create one
             </Link>
           </div>
         </CardContent>

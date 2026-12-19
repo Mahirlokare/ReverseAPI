@@ -3,7 +3,7 @@ import { Link, useNavigate } from 'react-router-dom'
 import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { z } from 'zod'
-import { Mail, Lock, User, Eye, EyeOff, AlertCircle } from 'lucide-react'
+import { Terminal, Eye, EyeOff } from 'lucide-react'
 import { Button } from '../components/ui/Button'
 import { Input } from '../components/ui/Input'
 import { Card, CardHeader, CardTitle, CardDescription, CardContent, CardFooter } from '../components/ui/Card'
@@ -11,15 +11,17 @@ import { useAuthStore } from '../lib/auth'
 import { api } from '../lib/api'
 import toast from 'react-hot-toast'
 
-const registerSchema = z.object({
-  email: z.string().email('Invalid email address'),
-  password: z.string().min(8, 'Password must be at least 8 characters'),
-  confirmPassword: z.string(),
-  full_name: z.string().optional().or(z.literal('')),
-}).refine((data) => data.password === data.confirmPassword, {
-  message: 'Passwords do not match',
-  path: ['confirmPassword'],
-})
+const registerSchema = z
+  .object({
+    email: z.string().email('Invalid email address'),
+    password: z.string().min(8, 'Password must be at least 8 characters'),
+    confirmPassword: z.string(),
+    full_name: z.string().optional().or(z.literal('')),
+  })
+  .refine((data) => data.password === data.confirmPassword, {
+    message: 'Passwords do not match',
+    path: ['confirmPassword'],
+  })
 
 type RegisterForm = z.infer<typeof registerSchema>
 
@@ -52,7 +54,6 @@ export function RegisterPage() {
         full_name: data.full_name?.trim() ? data.full_name.trim() : undefined,
       })
 
-      // Auto-login after registration
       const loginResponse = await api.post('/auth/login', {
         email: data.email,
         password: data.password,
@@ -68,7 +69,7 @@ export function RegisterPage() {
     } catch (error: unknown) {
       const axiosError = error as { response?: { data?: { detail?: string | Array<{ msg?: string }> } } }
       const detail = axiosError.response?.data?.detail
-      const message = Array.isArray(detail) ? detail.map(d => d.msg).filter(Boolean).join('; ') : detail
+      const message = Array.isArray(detail) ? detail.map((d) => d.msg).filter(Boolean).join('; ') : detail
       toast.error(message || 'Registration failed')
     } finally {
       setIsLoading(false)
@@ -76,21 +77,21 @@ export function RegisterPage() {
   }
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-muted/50 px-4 py-12">
-      <Card className="w-full max-w-md">
-        <CardHeader className="text-center">
-          <div className="mx-auto mb-4 h-12 w-12 rounded-xl bg-primary flex items-center justify-center">
-            <User className="h-7 w-7 text-primary-foreground" />
+    <div className="flex min-h-screen items-center justify-center bg-background auth-grid-bg px-4 py-12">
+      <Card className="w-full max-w-md border-border/80 shadow-2xl shadow-black/25 backdrop-blur-xl">
+        <CardHeader className="text-center pb-5">
+          <div className="mx-auto mb-4 h-12 w-12 rounded-xl bg-primary/15 ring-1 ring-primary/35 flex items-center justify-center">
+            <Terminal className="h-6 w-6 text-primary" />
           </div>
-          <CardTitle className="text-2xl">Create an account</CardTitle>
-          <CardDescription>Start discovering APIs with Reverse API Engineer</CardDescription>
+          <CardTitle className="text-2xl">Create your account</CardTitle>
+          <CardDescription>Start discovering APIs & generating typed clients</CardDescription>
         </CardHeader>
         <CardContent>
           <form onSubmit={handleSubmit(onSubmit)} className="space-y-4">
             <Input
               {...register('full_name')}
               label="Full Name (optional)"
-              placeholder="John Doe"
+              placeholder="Saad Momin"
               error={errors.full_name?.message}
               disabled={isLoading}
               autoComplete="name"
@@ -111,7 +112,7 @@ export function RegisterPage() {
                 {...register('password')}
                 type={showPassword ? 'text' : 'password'}
                 label="Password"
-                placeholder="••••••••"
+                placeholder="Min. 8 characters"
                 error={errors.password?.message}
                 disabled={isLoading}
                 autoComplete="new-password"
@@ -119,7 +120,7 @@ export function RegisterPage() {
               <button
                 type="button"
                 onClick={() => setShowPassword(!showPassword)}
-                className="absolute right-3 top-[38px] text-muted-foreground hover:text-foreground"
+                className="absolute right-3 top-[34px] text-muted-foreground hover:text-foreground transition-colors"
                 aria-label={showPassword ? 'Hide password' : 'Show password'}
               >
                 {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
@@ -131,7 +132,7 @@ export function RegisterPage() {
                 {...register('confirmPassword')}
                 type={showPassword ? 'text' : 'password'}
                 label="Confirm Password"
-                placeholder="••••••••"
+                placeholder="Repeat password"
                 error={errors.confirmPassword?.message}
                 disabled={isLoading}
                 autoComplete="new-password"
@@ -139,7 +140,7 @@ export function RegisterPage() {
               <button
                 type="button"
                 onClick={() => setShowPassword(!showPassword)}
-                className="absolute right-3 top-[38px] text-muted-foreground hover:text-foreground"
+                className="absolute right-3 top-[34px] text-muted-foreground hover:text-foreground transition-colors"
                 aria-label={showPassword ? 'Hide password' : 'Show password'}
               >
                 {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
